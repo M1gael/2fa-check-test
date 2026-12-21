@@ -1,0 +1,161 @@
+name: contributor-check
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+  issue_comment:
+    types: [created]
+
+permissions:
+  statuses: write
+  pull-requests: read
+
+jobs:
+  decide:
+    name: contributor-check decision
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request_target' || (github.event.issue.pull_request && github.event.comment.body == '/recheck')
+    # Runs for one commit queue one after another. A /recheck run's commit is only known once the
+    # PR is read, so it queues per PR and checks that the PRs at the commit did not change meanwhile.
+    concurrency:
+      group: contributor-check-${{ github.event.pull_request.head.sha || github.event.issue.number }}
+      cancel-in-progress: false
+    steps:
+      - name: Decide and post commit status
+        shell: bash
+        env:
+          CHECK_URL: ${{ secrets.CONTRIBUTOR_CHECK_URL }}
+          CHECK_KEY: ${{ secrets.CONTRIBUTOR_CHECK_KEY }}
+          EXEMPT: ${{ vars.CONTRIBUTOR_CHECK_EXEMPT }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # >>> contributor-check decision script
+          set -euo pipefail
+          export LC_ALL=C
+
+          fail() { echo "contributor-check: $*" >&2; exit 1; }
+
+          # Strip all trailing slashes.
+          CHECK_URL="${CHECK_URL:-}"
+          while [[ "$CHECK_URL" == */ ]]; do CHECK_URL="${CHECK_URL%/}"; done
+
+          # The token goes into a curl config on stdin, so it must be plain characters.
+          safe_re='^[A-Za-z0-9._~+/=-]+$'
+          [[ "${GH_TOKEN:-}" =~ $safe_re ]] || fail "GH_TOKEN is missing or has unexpected characters"
+          gh_api() {
+            printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github+json"\n' "$GH_TOKEN" |
+              curl -sS --fail --max-time 20 --retry 2 -K - "$@"
+          }
+
+          # PR data is read from the event file or the API as data, never as code.
+          case "$GITHUB_EVENT_NAME" in
+            pull_request_target)
+              pr_json=$(jq -c '.pull_request' "$GITHUB_EVENT_PATH")
+              ;;
+            issue_comment)
+              pr=$(jq -r '.issue.number' "$GITHUB_EVENT_PATH")
+              [[ "$pr" =~ ^[0-9]+$ ]] || fail "bad PR number"
+              pr_json=$(gh_api "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$pr") || fail "cannot read PR $pr"
+              [ "$(jq -r '.state' <<< "$pr_json")" = open ] || fail "PR $pr is not open"
+              ;;
+            *)
+              fail "unsupported event"
+              ;;
+          esac
+          pr=$(jq -r '.number' <<< "$pr_json")
+          sha=$(jq -r '.head.sha' <<< "$pr_json")
+          [[ "$pr" =~ ^[0-9]+$ ]] || fail "bad PR number"
+          [[ "$sha" =~ ^[0-9a-fA-F]{40}$ ]] || fail "bad head sha"
+          [[ "$(jq -r '.user.id' <<< "$pr_json")" =~ ^[1-9][0-9]*$ ]] || fail "bad author id"
+          [ -n "$(jq -r '.user.login // empty' <<< "$pr_json")" ] || fail "bad author login"
+
+          # A commit status belongs to the commit, so every open PR whose head is this commit shares it.
+          # Prints [id, login, type] of this PR's author and of every open PR at $sha. Lists /pulls, not
+          # /commits/{sha}/pulls, which leaves out PRs from forks. Fails at 1000 open PRs or more.
+          heads() {
+            local page body
+            jq -c '[.user.id, .user.login, .user.type]' <<< "$pr_json"
+            for page in 1 2 3 4 5 6 7 8 9 10; do
+              body=$(gh_api "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100&page=$page") || return 1
+              jq -c --arg sha "$sha" 'if type == "array" then .[] | select(.head.sha == $sha) | [.user.id, .user.login, .user.type] else error("not a list") end' <<< "$body" || return 1
+              [ "$(jq 'length' <<< "$body")" -lt 100 ] && return 0
+            done
+            return 1
+          }
+
+          unavailable="Contributor check unavailable, try /recheck later"
+          tmp=$(mktemp)
+          trap 'rm -f "$tmp"' EXIT
+
+          # decide ID LOGIN TYPE: sets state and desc for one author. Every failing reason gets the same
+          # description, because the status is public; the contributor sees the reason after signing in.
+          decide() {
+            local uid=$1 login=$2 utype=$3 lower_login item attempt code ok reason
+            state=error; desc="$unavailable"
+            # An author GitHub lists without a usable id or login cannot pass.
+            [[ "$uid" =~ ^[1-9][0-9]*$ ]] && [ -n "$login" ] && [ "$login" != "null" ] || return 0
+            # Exempt: a bot, or a login in EXEMPT (comma- or newline-separated, case-insensitive).
+            if [ "$utype" = "Bot" ]; then
+              state=success; desc="exempt (bot)"; return
+            fi
+            lower_login=$(printf '%s' "$login" | tr '[:upper:]' '[:lower:]')
+            IFS=',' read -ra items <<< "$(printf '%s' "${EXEMPT:-}" | tr '\n\r' ',,')"
+            for item in "${items[@]+"${items[@]}"}"; do
+              item=$(printf '%s' "$item" | tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+              if [ -n "$item" ] && [ "$item" = "$lower_login" ]; then
+                state=success; desc="exempt"; return
+              fi
+            done
+            if [ -z "$CHECK_URL" ] || [ -z "${CHECK_KEY:-}" ]; then
+              state=error; desc="Contributor check not configured"; return
+            elif ! [[ "$CHECK_KEY" =~ $safe_re ]]; then
+              state=error; desc="Contributor check key is invalid"; return
+            fi
+            code=000
+            for attempt in 1 2 3; do
+              code=$(printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/json"\n' "$CHECK_KEY" |
+                curl -sS --max-time 20 -o "$tmp" -w '%{http_code}' -K - "$CHECK_URL/api/check/$uid" 2>/dev/null) || code=000
+              case "$code" in
+                000|5??) if [ "$attempt" -lt 3 ]; then sleep 1; fi ;;
+                *) break ;;
+              esac
+            done
+            if [ "$code" = 200 ] && jq -s -e 'length == 1 and (.[0] | type == "object" and (.ok | type) == "boolean" and (.reason | type) == "string")' "$tmp" >/dev/null 2>&1; then
+              ok=$(jq -s -r '.[0].ok' "$tmp")
+              reason=$(jq -s -r '.[0].reason' "$tmp")
+              if [ "$ok" = true ] && [ "$reason" = ok ]; then
+                state=success; desc="CLA agreed, 2FA on"
+              else
+                state=failure; desc="Contributor check failed, sign in to see why: $CHECK_URL"
+              fi
+            fi
+          }
+
+          # Success only if every author passes; any failure wins over an error. The description is this
+          # PR's author's unless another author fails. If the set of PRs at $sha changes while this runs,
+          # decide again.
+          final_state=error; final_desc="$unavailable"
+          for round in 1 2 3; do
+            found=$(heads | awk '!seen[$0]++') || { final_state=error; final_desc="$unavailable"; break; }
+            final_state=success; final_desc=""
+            while IFS= read -r author; do
+              decide "$(jq -r '.[0]' <<< "$author")" "$(jq -r '.[1]' <<< "$author")" "$(jq -r '.[2]' <<< "$author")"
+              [ -n "$final_desc" ] || final_desc="$desc"
+              if [ "$state" = failure ] || { [ "$state" = error ] && [ "$final_state" = success ]; }; then
+                final_state=$state; final_desc="$desc"
+              fi
+            done <<< "$found"
+            again=$(heads | awk '!seen[$0]++') || { final_state=error; final_desc="$unavailable"; break; }
+            [ "$again" != "$found" ] || break
+            final_state=error; final_desc="$unavailable"
+          done
+          state=$final_state; desc="${final_desc:0:140}"
+
+          # target_url is left out when there is no CHECK_URL (GitHub rejects an invalid one).
+          target=""
+          [ -z "$CHECK_URL" ] || target="$CHECK_URL/"
+          payload=$(jq -n --arg state "$state" --arg desc "$desc" --arg url "$target" \
+            '{state: $state, context: "contributor-check", description: $desc, target_url: $url} | if $url == "" then del(.target_url) else . end')
+          gh_api -X POST -d "$payload" -o /dev/null "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/statuses/$sha" || fail "could not post status"
+          echo "contributor-check: $state - $desc"
+          # <<< contributor-check decision script
